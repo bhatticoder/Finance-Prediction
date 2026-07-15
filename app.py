@@ -6,13 +6,21 @@ import shutil
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Optional
+import pandas as pd
+import yfinance as yf
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 import numpy as np
 try:
-    import tflite_runtime.interpreter as tflite
+    import ai_edge_litert.interpreter as tflite
 except ImportError:
-    # fallback for local development if tflite-runtime is missing but tensorflow is installed
-    from tensorflow import lite as tflite
+    try:
+        import tflite_runtime.interpreter as tflite
+    except ImportError:
+        from tensorflow import lite as tflite
 
 
 BASE_DIR = Path(__file__).resolve().parent
