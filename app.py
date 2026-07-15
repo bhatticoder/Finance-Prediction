@@ -8,13 +8,6 @@ from pathlib import Path
 from typing import Literal, Optional
 
 import numpy as np
-import pandas as pd
-import yfinance as yf
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
-
 try:
     import tflite_runtime.interpreter as tflite
 except ImportError:
