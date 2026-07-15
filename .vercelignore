@@ -8,3 +8,5 @@ results/
 *.bib
 *.csv
 __pycache__/
+models/*.keras
+models/*.keras.zip

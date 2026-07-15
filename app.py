@@ -7,10 +7,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Optional
 
-# Silence TensorFlow startup warnings before importing keras.
-os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
-os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
-
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -18,7 +14,12 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from tensorflow import keras
+
+try:
+    import tflite_runtime.interpreter as tflite
+except ImportError:
+    # fallback for local development if tflite-runtime is missing but tensorflow is installed
+    from tensorflow import lite as tflite
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -34,9 +35,9 @@ FEATURE_COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
 MODEL_NAMES = Literal["gru", "lstm", "rnn"]
 
 MODEL_PATHS = {
-    "gru": MODEL_DIR / "gru.keras.zip",
-    "lstm": MODEL_DIR / "lstm_financial_model.keras.zip",
-    "rnn": MODEL_DIR / "stable_rnn_model.keras",
+    "gru": MODEL_DIR / "gru.tflite",
+    "lstm": MODEL_DIR / "lstm.tflite",
+    "rnn": MODEL_DIR / "rnn.tflite",
 }
 
 RESULTS_PATHS = {
@@ -56,25 +57,14 @@ class PredictionRequest(BaseModel):
     )
 
 
-def _ensure_runtime_dir() -> Path:
-    RUNTIME_MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    return RUNTIME_MODEL_DIR
-
-
-def _prepared_model_path(model_name: str) -> Path:
-    source = MODEL_PATHS[model_name]
-    if source.suffix == ".zip":
-        target = _ensure_runtime_dir() / source.stem
-        if not target.exists() or target.stat().st_mtime < source.stat().st_mtime:
-            shutil.copyfile(source, target)
-        return target
-    return source
-
-
-@lru_cache(maxsize=3)
 def _load_model(model_name: str):
-    path = _prepared_model_path(model_name)
-    return keras.models.load_model(path, compile=False)
+    path = MODEL_PATHS[model_name]
+    if not path.exists():
+        raise HTTPException(status_code=500, detail=f"TFLite model {model_name} not found.")
+    
+    interpreter = tflite.Interpreter(model_path=str(path))
+    interpreter.allocate_tensors()
+    return interpreter
 
 
 def _normalize_window(values: np.ndarray) -> np.ndarray:
@@ -151,11 +141,19 @@ def _prepare_prediction_window(features: np.ndarray) -> np.ndarray:
 
 
 def _predict_direction(model_name: str, features: np.ndarray) -> dict:
-    model = _load_model(model_name)
+    interpreter = _load_model(model_name)
     prepared = _prepare_prediction_window(features)
-    batch = np.expand_dims(prepared, axis=0)
-
-    prediction = model.predict(batch, verbose=0)
+    
+    input_details = interpreter.get_input_details()
+    output_details = interpreter.get_output_details()
+    
+    # Keras models usually expect float32
+    batch = np.expand_dims(prepared, axis=0).astype(np.float32)
+    
+    interpreter.set_tensor(input_details[0]['index'], batch)
+    interpreter.invoke()
+    prediction = interpreter.get_tensor(output_details[0]['index'])
+    
     probability = float(np.squeeze(prediction))
     direction = "up" if probability >= 0.5 else "down"
     confidence = probability if direction == "up" else 1 - probability
