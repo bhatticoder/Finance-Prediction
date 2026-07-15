@@ -12,22 +12,12 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-
 import numpy as np
-try:
-    import ai_edge_litert.interpreter as tflite
-except ImportError:
-    try:
-        import tflite_runtime.interpreter as tflite
-    except ImportError:
-        from tensorflow import lite as tflite
-
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 MODEL_DIR = BASE_DIR / "models"
 RESULTS_DIR = BASE_DIR / "results"
-RUNTIME_MODEL_DIR = MODEL_DIR / ".runtime"
 
 MARKET_SYMBOL = "SPY"
 LOOKBACK = 5
@@ -36,9 +26,9 @@ FEATURE_COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
 MODEL_NAMES = Literal["gru", "lstm", "rnn"]
 
 MODEL_PATHS = {
-    "gru": MODEL_DIR / "gru.tflite",
-    "lstm": MODEL_DIR / "lstm.tflite",
-    "rnn": MODEL_DIR / "rnn.tflite",
+    "gru": MODEL_DIR / "gru_weights.npz",
+    "lstm": MODEL_DIR / "lstm_weights.npz",
+    "rnn": MODEL_DIR / "rnn_weights.npz",
 }
 
 RESULTS_PATHS = {
@@ -50,23 +40,22 @@ RESULTS_PATHS = {
 app = FastAPI(title="MarketMind AI", version="2.0.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
-
 class PredictionRequest(BaseModel):
     features: Optional[list[list[float]]] = Field(
         default=None,
         description="Window of OHLCV rows. The latest 5 rows are used for prediction.",
     )
 
+def sigmoid(x):
+    return 1 / (1 + np.exp(-x))
 
+@lru_cache(maxsize=3)
 def _load_model(model_name: str):
     path = MODEL_PATHS[model_name]
     if not path.exists():
-        raise HTTPException(status_code=500, detail=f"TFLite model {model_name} not found.")
+        raise HTTPException(status_code=500, detail=f"Numpy model weights for {model_name} not found.")
     
-    interpreter = tflite.Interpreter(model_path=str(path))
-    interpreter.allocate_tensors()
-    return interpreter
-
+    return np.load(path)
 
 def _normalize_window(values: np.ndarray) -> np.ndarray:
     array = np.asarray(values, dtype=np.float32)
@@ -80,7 +69,6 @@ def _normalize_window(values: np.ndarray) -> np.ndarray:
     std = array.std(axis=0, keepdims=True)
     std[std == 0] = 1.0
     return (array - mean) / std
-
 
 def _fetch_live_market_data(rows: int = DEFAULT_ROWS) -> pd.DataFrame:
     history = yf.download(
@@ -140,22 +128,68 @@ def _prepare_prediction_window(features: np.ndarray) -> np.ndarray:
     window = features[-LOOKBACK:]
     return _normalize_window(window)
 
+def predict_gru_numpy(x_seq, npz):
+    w, u, b = npz['gru_0'], npz['gru_1'], npz['gru_2']
+    units = u.shape[0]
+    h = np.zeros(units)
+    b_w, b_u = b[0], b[1]
+    
+    for t in range(x_seq.shape[0]):
+        x = x_seq[t]
+        z_r_w = np.dot(x, w[:, :2*units]) + b_w[:2*units]
+        z_r_u = np.dot(h, u[:, :2*units]) + b_u[:2*units]
+        gates = sigmoid(z_r_w + z_r_u)
+        z, r = gates[:units], gates[units:]
+        
+        c_w = np.dot(x, w[:, 2*units:]) + b_w[2*units:]
+        c_u = r * (np.dot(h, u[:, 2*units:]) + b_u[2*units:])
+        h_tilde = np.tanh(c_w + c_u)
+        h = z * h + (1 - z) * h_tilde
+        
+    gamma, beta, mean, var = npz['batch_normalization_0'], npz['batch_normalization_1'], npz['batch_normalization_2'], npz['batch_normalization_3']
+    h = (h - mean) / np.sqrt(var + 1e-3) * gamma + beta
+    
+    out = np.dot(h, npz['dense_0']) + npz['dense_1']
+    out = np.maximum(0, out)
+    out = np.dot(out, npz['dense_1_0']) + npz['dense_1_1']
+    return sigmoid(out)[0]
+
+def predict_lstm_numpy(x_seq, npz):
+    w, u, b = npz['lstm_13_0'], npz['lstm_13_1'], npz['lstm_13_2']
+    units = u.shape[0]
+    h, c = np.zeros(units), np.zeros(units)
+    
+    for t in range(x_seq.shape[0]):
+        x = x_seq[t]
+        z = np.dot(x, w) + np.dot(h, u) + b
+        i, f = sigmoid(z[:units]), sigmoid(z[units:2*units])
+        c_tilde, o = np.tanh(z[2*units:3*units]), sigmoid(z[3*units:])
+        c = f * c + i * c_tilde
+        h = o * np.tanh(c)
+        
+    out = np.maximum(0, np.dot(h, npz['dense_26_0']) + npz['dense_26_1'])
+    return sigmoid(np.dot(out, npz['dense_27_0']) + npz['dense_27_1'])[0]
+
+def predict_rnn_numpy(x_seq, npz):
+    w, u, b = npz['simple_rnn_4_0'], npz['simple_rnn_4_1'], npz['simple_rnn_4_2']
+    h = np.zeros(u.shape[0])
+    for t in range(x_seq.shape[0]):
+        h = np.tanh(np.dot(x_seq[t], w) + np.dot(h, u) + b)
+    out = np.maximum(0, np.dot(h, npz['dense_8_0']) + npz['dense_8_1'])
+    return sigmoid(np.dot(out, npz['dense_9_0']) + npz['dense_9_1'])[0]
+
 
 def _predict_direction(model_name: str, features: np.ndarray) -> dict:
-    interpreter = _load_model(model_name)
+    npz = _load_model(model_name)
     prepared = _prepare_prediction_window(features)
     
-    input_details = interpreter.get_input_details()
-    output_details = interpreter.get_output_details()
+    if model_name == "gru":
+        probability = float(predict_gru_numpy(prepared, npz))
+    elif model_name == "lstm":
+        probability = float(predict_lstm_numpy(prepared, npz))
+    else:
+        probability = float(predict_rnn_numpy(prepared, npz))
     
-    # Keras models usually expect float32
-    batch = np.expand_dims(prepared, axis=0).astype(np.float32)
-    
-    interpreter.set_tensor(input_details[0]['index'], batch)
-    interpreter.invoke()
-    prediction = interpreter.get_tensor(output_details[0]['index'])
-    
-    probability = float(np.squeeze(prediction))
     direction = "up" if probability >= 0.5 else "down"
     confidence = probability if direction == "up" else 1 - probability
 
@@ -241,5 +275,4 @@ def health():
 
 if __name__ == "__main__":
     import uvicorn
-
     uvicorn.run(app, host="127.0.0.1", port=8000)
